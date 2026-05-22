@@ -1,59 +1,243 @@
-<p align="center"><a href="https://laravel.com" target="_blank"><img src="https://raw.githubusercontent.com/laravel/art/master/logo-lockup/5%20SVG/2%20CMYK/1%20Full%20Color/laravel-logolockup-cmyk-red.svg" width="400" alt="Laravel Logo"></a></p>
+# Mentoria — Cadastro de Produtos com Estoque e Variações
 
-<p align="center">
-<a href="https://github.com/laravel/framework/actions"><img src="https://github.com/laravel/framework/workflows/tests/badge.svg" alt="Build Status"></a>
-<a href="https://packagist.org/packages/laravel/framework"><img src="https://img.shields.io/packagist/dt/laravel/framework" alt="Total Downloads"></a>
-<a href="https://packagist.org/packages/laravel/framework"><img src="https://img.shields.io/packagist/v/laravel/framework" alt="Latest Stable Version"></a>
-<a href="https://packagist.org/packages/laravel/framework"><img src="https://img.shields.io/packagist/l/laravel/framework" alt="License"></a>
-</p>
+Desafio de arquitetura em PHP usando **Domain Model + Repository Pattern** dentro de um projeto Laravel 12. O objetivo é mostrar como isolar regras de negócio do framework, mantendo um domínio rico, testável e independente de Eloquent/HTTP.
 
-## About Laravel
+## Stack
 
-Laravel is a web application framework with expressive, elegant syntax. We believe development must be an enjoyable and creative experience to be truly fulfilling. Laravel takes the pain out of development by easing common tasks used in many web projects, such as:
+- PHP 8.2+ · Laravel 12 · PHPUnit 11
+- SQLite (default) — substituível por MySQL trocando `.env` sem mudar o domínio
 
-- [Simple, fast routing engine](https://laravel.com/docs/routing).
-- [Powerful dependency injection container](https://laravel.com/docs/container).
-- Multiple back-ends for [session](https://laravel.com/docs/session) and [cache](https://laravel.com/docs/cache) storage.
-- Expressive, intuitive [database ORM](https://laravel.com/docs/eloquent).
-- Database agnostic [schema migrations](https://laravel.com/docs/migrations).
-- [Robust background job processing](https://laravel.com/docs/queues).
-- [Real-time event broadcasting](https://laravel.com/docs/broadcasting).
+## Arquitetura em camadas
 
-Laravel is accessible, powerful, and provides tools required for large, robust applications.
+Dependências apontam sempre para dentro: HTTP → Application → Domain. A infraestrutura (Eloquent) implementa interfaces declaradas no domínio, então o domínio não conhece Laravel.
 
-## Learning Laravel
+```
+app/
+├── Domain/Product/                      # regras de negócio puras (sem Laravel)
+│   ├── Product.php                      # AGGREGATE ROOT — controla variações e invariantes
+│   ├── ProductVariation.php             # entidade filha (sku, atributos, preço, estoque)
+│   ├── ProductRepository.php            # INTERFACE de persistência
+│   ├── ValueObjects/                    # Sku, Price, Stock, Color, Size, VariationAttributes
+│   └── Exceptions/                      # exceções de domínio tipadas
+│
+├── Application/Product/                 # casos de uso (orquestram o domínio)
+│   ├── CreateProduct, AddStock, RemoveStock, FindProduct, ListProducts
+│   ├── AddVariation, RemoveVariation, ListVariations
+│   ├── AddVariationStock, RemoveVariationStock
+│   └── DTO/                             # input objects dos use cases
+│
+├── Infrastructure/Persistence/Eloquent/ # implementação concreta da interface
+│   ├── ProductModel.php                 # Eloquent — só vive na infra
+│   ├── ProductVariationModel.php
+│   └── EloquentProductRepository.php    # persiste o agregado inteiro em transação
+│
+└── Http/                                # adaptador HTTP (controllers “finos”)
+    ├── Controllers/                     # ProductController, ProductVariationController
+    ├── Requests/                        # validação + mapeamento para DTO
+    └── Resources/                       # serialização do domínio para JSON
+```
 
-Laravel has the most extensive and thorough [documentation](https://laravel.com/docs) and video tutorial library of all modern web application frameworks, making it a breeze to get started with the framework. You can also check out [Laravel Learn](https://laravel.com/learn), where you will be guided through building a modern Laravel application.
+### Princípios aplicados
 
-If you don't feel like reading, [Laracasts](https://laracasts.com) can help. Laracasts contains thousands of video tutorials on a range of topics including Laravel, modern PHP, unit testing, and JavaScript. Boost your skills by digging into our comprehensive video library.
+| Camada           | Conhece                          | Não conhece                        |
+| ---------------- | -------------------------------- | ---------------------------------- |
+| Domain           | nada externo                     | Laravel, Eloquent, HTTP, DB        |
+| Application      | Domain + interface do repositório| Eloquent, HTTP                     |
+| Infrastructure   | Domain (implementa interface)    | HTTP                               |
+| Http             | Application (use cases)          | Eloquent diretamente               |
 
-## Laravel Sponsors
+O bind `ProductRepository → EloquentProductRepository` mora em `AppServiceProvider`. Trocar a persistência (Doctrine, MongoDB, in-memory) é trocar o bind — nada mais.
 
-We would like to extend our thanks to the following sponsors for funding Laravel development. If you are interested in becoming a sponsor, please visit the [Laravel Partners program](https://partners.laravel.com).
+## Modelo de domínio
 
-### Premium Partners
+**Product** (aggregate root)
+- VOs imutáveis: `Sku` (formato A-Z, 0-9, '-'), `Price` (armazena `cents:int`, sem float em dinheiro), `Stock` (≥ 0)
+- Operações de negócio: `addStock`, `removeStock`, `rename`, `changePrice`
+- Gerencia a coleção de variações: `addVariation`, `removeVariation`, `findVariation`
+- Invariantes protegidas no próprio agregado:
+  - SKU único dentro do produto entre variações
+  - Atributos cor+tamanho não podem se repetir (`Red/P` ≠ `Blue/P`, mas `Red/P` = `red/p` colide)
+  - Estoque nunca fica negativo (lança `InsufficientStockException`)
 
-- **[Vehikl](https://vehikl.com)**
-- **[Tighten Co.](https://tighten.co)**
-- **[Kirschbaum Development Group](https://kirschbaumdevelopment.com)**
-- **[64 Robots](https://64robots.com)**
-- **[Curotec](https://www.curotec.com/services/technologies/laravel)**
-- **[DevSquad](https://devsquad.com/hire-laravel-developers)**
-- **[Redberry](https://redberry.international/laravel-development)**
-- **[Active Logic](https://activelogic.com)**
+**ProductVariation** (entidade filha)
+- Possui SKU próprio, preço próprio (`Price`), estoque próprio (`Stock`) e `VariationAttributes`
+- `VariationAttributes` exige **pelo menos um** entre `Color` e `Size`
+- Operações: `addStock`, `removeStock`, `changePrice`
 
-## Contributing
+**Exceções de domínio** mapeadas para HTTP no `bootstrap/app.php`:
 
-Thank you for considering contributing to the Laravel framework! The contribution guide can be found in the [Laravel documentation](https://laravel.com/docs/contributions).
+| Exceção                                | HTTP |
+| -------------------------------------- | ---- |
+| `ProductNotFoundException` / `VariationNotFoundException` | 404 |
+| `SkuAlreadyExistsException` / `DuplicateVariationException` | 409 |
+| `InsufficientStockException`           | 422 |
+| `InvalidSkuException` / `InvalidPriceException` / `InvalidStockException` / `InvalidVariationAttributeException` | 422 |
 
-## Code of Conduct
+## Setup
 
-In order to ensure that the Laravel community is welcoming to all, please review and abide by the [Code of Conduct](https://laravel.com/docs/contributions#code-of-conduct).
+```bash
+composer install
+cp .env.example .env
+php artisan key:generate
+touch database/database.sqlite
+php artisan migrate
+```
 
-## Security Vulnerabilities
+Para usar MySQL em vez de SQLite, ajuste no `.env`:
 
-If you discover a security vulnerability within Laravel, please send an e-mail to Taylor Otwell via [taylor@laravel.com](mailto:taylor@laravel.com). All security vulnerabilities will be promptly addressed.
+```env
+DB_CONNECTION=mysql
+DB_HOST=127.0.0.1
+DB_PORT=3306
+DB_DATABASE=mentoria
+DB_USERNAME=root
+DB_PASSWORD=
+```
 
-## License
+As migrations usam tipos portáveis, então não é preciso mudar nada no código.
 
-The Laravel framework is open-sourced software licensed under the [MIT license](https://opensource.org/licenses/MIT).
+## Como rodar
+
+```bash
+php artisan serve            # API em http://127.0.0.1:8000
+php artisan test             # roda 77 testes (~0.4s)
+```
+
+## Endpoints
+
+### Produtos
+
+| Método | Rota                              | Body                                                  | Descrição              |
+| ------ | --------------------------------- | ----------------------------------------------------- | ---------------------- |
+| GET    | `/api/products`                   | —                                                     | Lista todos            |
+| GET    | `/api/products/{id}`              | —                                                     | Detalhe + variações    |
+| POST   | `/api/products`                   | `{ name, sku, price_cents, initial_stock? }`          | Cria produto           |
+| POST   | `/api/products/{id}/stock/add`    | `{ quantity }`                                        | Entrada de estoque     |
+| POST   | `/api/products/{id}/stock/remove` | `{ quantity }`                                        | Saída de estoque       |
+
+### Variações
+
+| Método | Rota                                                       | Body                                                         |
+| ------ | ---------------------------------------------------------- | ------------------------------------------------------------ |
+| GET    | `/api/products/{id}/variations`                            | —                                                            |
+| POST   | `/api/products/{id}/variations`                            | `{ sku, color?, size?, price_cents, initial_stock? }`        |
+| DELETE | `/api/products/{id}/variations/{varId}`                    | —                                                            |
+| POST   | `/api/products/{id}/variations/{varId}/stock/add`          | `{ quantity }`                                               |
+| POST   | `/api/products/{id}/variations/{varId}/stock/remove`       | `{ quantity }`                                               |
+
+### Exemplo de fluxo
+
+```bash
+# cria produto simples
+curl -X POST http://127.0.0.1:8000/api/products \
+  -H 'Content-Type: application/json' -H 'Accept: application/json' \
+  -d '{"name":"Camiseta","sku":"TS-1","price_cents":5990}'
+
+# adiciona variações
+curl -X POST http://127.0.0.1:8000/api/products/1/variations \
+  -H 'Content-Type: application/json' -H 'Accept: application/json' \
+  -d '{"sku":"TS-1-RED-P","color":"Red","size":"P","price_cents":5990,"initial_stock":10}'
+
+curl -X POST http://127.0.0.1:8000/api/products/1/variations \
+  -H 'Content-Type: application/json' -H 'Accept: application/json' \
+  -d '{"sku":"TS-1-BLU-M","color":"Blue","size":"M","price_cents":6490,"initial_stock":4}'
+
+# saída de estoque na variação
+curl -X POST http://127.0.0.1:8000/api/products/1/variations/1/stock/remove \
+  -H 'Content-Type: application/json' -H 'Accept: application/json' \
+  -d '{"quantity":3}'
+
+# detalhe do agregado (produto + variações + total_stock)
+curl http://127.0.0.1:8000/api/products/1 -H 'Accept: application/json'
+```
+
+Resposta de `GET /api/products/1`:
+
+```json
+{
+  "data": {
+    "id": 1,
+    "name": "Camiseta",
+    "sku": "TS-1",
+    "price_cents": 5990,
+    "price": 59.9,
+    "stock": 0,
+    "has_variations": true,
+    "total_stock": 11,
+    "variations": [
+      { "id": 1, "sku": "TS-1-RED-P", "color": "Red", "size": "P", "label": "Red / P", "price_cents": 5990, "price": 59.9, "stock": 7 },
+      { "id": 2, "sku": "TS-1-BLU-M", "color": "Blue", "size": "M", "label": "Blue / M", "price_cents": 6490, "price": 64.9, "stock": 4 }
+    ]
+  }
+}
+```
+
+## Estratégia de testes
+
+```
+tests/
+├── Unit/Domain/              # PHPUnit puro, sem Laravel — VOs e entidades
+├── Unit/Application/         # use cases com InMemoryProductRepository
+├── Feature/                  # tocam o banco (SQLite em memória)
+│   ├── EloquentProductRepositoryTest.php
+│   ├── EloquentVariationPersistenceTest.php
+│   ├── ProductHttpTest.php
+│   └── VariationHttpTest.php
+└── Support/
+    └── InMemoryProductRepository.php   # fake implementando ProductRepository
+```
+
+A interface de repositório torna os testes da camada de aplicação rápidos e independentes do banco: o `InMemoryProductRepository` implementa o mesmo contrato e atribui IDs como o Eloquent. Os testes de infraestrutura validam separadamente o round-trip de persistência (incluindo o diff de variações: insert/update/delete).
+
+```bash
+php artisan test                              # tudo
+php artisan test --testsuite=Unit             # só domínio + aplicação
+php artisan test --filter VariationHttpTest   # um arquivo
+```
+
+## Decisões de design
+
+- **Dinheiro em centavos (`int`), nunca float** — `Price::fromCents()` é o caminho preferido.
+- **Value Objects imutáveis** — operações em `Stock` retornam novo `Stock`.
+- **Variação é entidade dentro do agregado**, não agregado próprio: isso garante consistência transacional (criação, movimentação e remoção sempre passam pelo `Product`, que valida invariantes antes do `save`).
+- **Variação tem preço próprio**, não apenas delta sobre o pai — modela o caso real (GG custa mais).
+- **`total_stock` é computado**: produto sem variações usa `stock` do produto; com variações, soma das variações.
+- **Equality dos atributos é case-insensitive** em cor; tamanho é normalizado para uppercase. `Red/P` colide com `red/p` (evita variações fantasma).
+- **Exceções de domínio são tipadas e mapeadas para HTTP no boot** — controllers não precisam de try/catch.
+
+## Estrutura completa de arquivos
+
+```
+app/Domain/Product/
+├── Product.php
+├── ProductVariation.php
+├── ProductRepository.php
+├── ValueObjects/{Sku,Price,Stock,Color,Size,VariationAttributes}.php
+└── Exceptions/
+    ├── DomainException.php
+    ├── InsufficientStockException.php
+    ├── InvalidPriceException.php
+    ├── InvalidSkuException.php
+    ├── InvalidStockException.php
+    ├── InvalidVariationAttributeException.php
+    ├── ProductNotFoundException.php
+    ├── SkuAlreadyExistsException.php
+    ├── DuplicateVariationException.php
+    └── VariationNotFoundException.php
+
+app/Application/Product/
+├── CreateProduct, AddStock, RemoveStock, FindProduct, ListProducts.php
+├── AddVariation, RemoveVariation, ListVariations.php
+├── AddVariationStock, RemoveVariationStock.php
+└── DTO/{CreateProductInput,StockMovementInput,AddVariationInput,VariationStockMovementInput}.php
+
+app/Infrastructure/Persistence/Eloquent/
+├── ProductModel.php
+├── ProductVariationModel.php
+└── EloquentProductRepository.php
+
+app/Http/
+├── Controllers/{ProductController,ProductVariationController}.php
+├── Requests/{CreateProductRequest,StockMovementRequest,AddVariationRequest,VariationStockMovementRequest}.php
+└── Resources/{ProductResource,ProductVariationResource}.php
+```
